@@ -94,10 +94,10 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/xhit/go-str2duration/v2 v2.2.0 h1:SofrD1D+8IuhhkP+OiG1ij4Zq+FiiYSEY/sORBanDG0=
 github.com/xhit/go-str2duration/v2 v2.2.0/go.mod h1:ohY8p+0f07DiV6Em5LKB0s2YpLtXVyJfNt1+BlmyAsU=
-github.com/yandex-cloud/go-genproto v0.147.0 h1:f2MA5n+P6C/wmDWt0oPArBKdP1CKqpaEFloA6dl3MbQ=
-github.com/yandex-cloud/go-genproto v0.147.0/go.mod h1:0LDD/IZLIUIV4iPH+YcF+jysO3jkSvADFGm4dCAuwQo=
-github.com/yandex-cloud/go-sdk v0.56.0 h1:J4wlSONoZy8mWB3Y4vm1+0xXZogmtCRa3neCl3ThWik=
-github.com/yandex-cloud/go-sdk v0.56.0/go.mod h1:zuNSFTAcNcn3+TMvfY4hxwXkAkUonlyaoVPdwQOWq10=
+github.com/yandex-cloud/go-genproto v0.148.0 h1:u+W+Bh3yoaIr2vmaF25ZWODpWZFeLT/1GtzBN3dYR48=
+github.com/yandex-cloud/go-genproto v0.148.0/go.mod h1:0LDD/IZLIUIV4iPH+YcF+jysO3jkSvADFGm4dCAuwQo=
+github.com/yandex-cloud/go-sdk v0.57.0 h1:CgzfDooN49oEUApSZ51BLg8DjXpvZEe8vpdxaWvjLts=
+github.com/yandex-cloud/go-sdk v0.57.0/go.mod h1:tQcp5nWgoGPEdABa7EgHVX1uHxAlzTB1x7OFC3XREYw=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 go.yaml.in/yaml/v2 v2.4.4 h1:tuyd0P+2Ont/d6e2rl3be67goVK4R6deVxCUX5vyPaQ=
