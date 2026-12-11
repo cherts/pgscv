@@ -10,7 +10,7 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/rs/zerolog v1.35.1
 	github.com/stretchr/testify v1.12.1
-	github.com/yandex-cloud/go-genproto v0.147.0
+	github.com/yandex-cloud/go-genproto v0.148.0
 	github.com/yandex-cloud/go-sdk v0.56.0
 	golang.org/x/net v0.63.0
 	golang.org/x/time v0.16.0
