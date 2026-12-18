@@ -6,7 +6,9 @@ import (
 
 	"github.com/cherts/pgscv/internal/model"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPostgresReplicationCollector_Update(t *testing.T) {
@@ -25,6 +27,52 @@ func TestPostgresReplicationCollector_Update(t *testing.T) {
 	pipeline(t, input)
 }
 
+func TestPostgresReplicationCollector_DistinctSenders(t *testing.T) {
+	c, err := NewPostgresReplicationCollector(nil, model.CollectorSettings{})
+	require.NoError(t, err)
+	res := &model.PGResult{
+		Colnames: []pgconn.FieldDescription{
+			{Name: "sender_id"}, {Name: "client_addr"}, {Name: "client_port"},
+			{Name: "user"}, {Name: "application_name"}, {Name: "state"},
+			{Name: "flush_lag_bytes"}, {Name: "flush_lag_seconds"},
+			{Name: "total_lag_bytes"}, {Name: "total_lag_seconds"},
+		},
+	}
+	senderIDs := []string{"slot:cdc_a", "slot:cdc_b", "pid:100", "pid:101"}
+	for _, id := range senderIDs {
+		row := make([]sql.NullString, 0, len(res.Colnames))
+		for _, value := range []string{id, "127.0.0.1", "-1", "replicator", "replication", "streaming", "100", "2", "300", "5"} {
+			row = append(row, sql.NullString{String: value, Valid: true})
+		}
+		res.Rows = append(res.Rows, row)
+	}
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(replicationMetricsFunc(func(ch chan<- prometheus.Metric) {
+		c.(*postgresReplicationCollector).collectStats(res, ch)
+	}))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 4)
+	for _, family := range families {
+		var ids []string
+		for _, metric := range family.Metric {
+			for _, label := range metric.Label {
+				if label.GetName() == "sender_id" {
+					ids = append(ids, label.GetValue())
+				}
+			}
+		}
+		assert.ElementsMatch(t, senderIDs, ids, family.GetName())
+	}
+}
+
+type replicationMetricsFunc func(chan<- prometheus.Metric)
+
+func (replicationMetricsFunc) Describe(chan<- *prometheus.Desc) {}
+
+func (f replicationMetricsFunc) Collect(ch chan<- prometheus.Metric) { f(ch) }
+
 func Test_parsePostgresReplicationStats(t *testing.T) {
 	var testCases = []struct {
 		name string
@@ -37,21 +85,21 @@ func Test_parsePostgresReplicationStats(t *testing.T) {
 				Nrows: 1,
 				Ncols: 14,
 				Colnames: []pgconn.FieldDescription{
-					{Name: "pid"}, {Name: "client_addr"}, {Name: "client_port"}, {Name: "user"}, {Name: "application_name"}, {Name: "state"},
+					{Name: "sender_id"}, {Name: "client_addr"}, {Name: "client_port"}, {Name: "user"}, {Name: "application_name"}, {Name: "state"},
 					{Name: "pending_lag_bytes"}, {Name: "write_lag_bytes"}, {Name: "flush_lag_bytes"},
 					{Name: "replay_lag_bytes"}, {Name: "total_lag_bytes"}, {Name: "write_lag_seconds"},
 					{Name: "flush_lag_seconds"}, {Name: "replay_lag_seconds"}, {Name: "total_lag_seconds"},
 				},
 				Rows: [][]sql.NullString{
 					{
-						{String: "123456", Valid: true}, {String: "127.0.0.1", Valid: true}, {String: "51658", Valid: true}, {String: "testuser", Valid: true}, {String: "testapp", Valid: true},
+						{String: "slot:standby", Valid: true}, {String: "127.0.0.1", Valid: true}, {String: "51658", Valid: true}, {String: "testuser", Valid: true}, {String: "testapp", Valid: true},
 						{String: "teststate", Valid: true},
 						{String: "100", Valid: true}, {String: "200", Valid: true}, {String: "300", Valid: true}, {String: "400", Valid: true},
 						{String: "500", Valid: true}, {String: "600", Valid: true}, {String: "700", Valid: true}, {String: "800", Valid: true}, {String: "2100", Valid: true},
 					},
 					{
 						// pg_receivewals and pg_basebackups don't have replay lag.
-						{String: "101010", Valid: true}, {String: "127.0.0.1", Valid: true}, {String: "52441", Valid: true}, {String: "testuser", Valid: true}, {String: "pg_receivewal", Valid: true},
+						{String: "pid:101010", Valid: true}, {String: "127.0.0.1", Valid: true}, {String: "52441", Valid: true}, {String: "testuser", Valid: true}, {String: "pg_receivewal", Valid: true},
 						{String: "teststate", Valid: true},
 						{String: "4257", Valid: true}, {String: "8452", Valid: true}, {String: "5785", Valid: true}, {String: "", Valid: false},
 						{String: "", Valid: false}, {String: "2458", Valid: true}, {String: "7871", Valid: true}, {String: "6896", Valid: true}, {String: "17225", Valid: true},
@@ -59,15 +107,15 @@ func Test_parsePostgresReplicationStats(t *testing.T) {
 				},
 			},
 			want: map[string]postgresReplicationStat{
-				"123456": {
-					pid: "123456", clientaddr: "127.0.0.1", clientport: "51658", user: "testuser", applicationName: "testapp", state: "teststate",
+				"slot:standby": {
+					senderID: "slot:standby", clientaddr: "127.0.0.1", clientport: "51658", user: "testuser", applicationName: "testapp", state: "teststate",
 					values: map[string]float64{
 						"pending_lag_bytes": 100, "write_lag_bytes": 200, "flush_lag_bytes": 300, "replay_lag_bytes": 400, "total_lag_bytes": 500,
 						"write_lag_seconds": 600, "flush_lag_seconds": 700, "replay_lag_seconds": 800, "total_lag_seconds": 2100,
 					},
 				},
-				"101010": {
-					pid: "101010", clientaddr: "127.0.0.1", clientport: "52441", user: "testuser", applicationName: "pg_receivewal", state: "teststate",
+				"pid:101010": {
+					senderID: "pid:101010", clientaddr: "127.0.0.1", clientport: "52441", user: "testuser", applicationName: "pg_receivewal", state: "teststate",
 					values: map[string]float64{
 						"pending_lag_bytes": 4257, "write_lag_bytes": 8452, "flush_lag_bytes": 5785,
 						"write_lag_seconds": 2458, "flush_lag_seconds": 7871, "replay_lag_seconds": 6896, "total_lag_seconds": 17225,
@@ -79,7 +127,7 @@ func Test_parsePostgresReplicationStats(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parsePostgresReplicationStats(tc.res, []string{"client_addr", "client_port", "user", "application_name", "state", "type"})
+			got := parsePostgresReplicationStats(tc.res, []string{"client_addr", "client_port", "user", "application_name", "state", "sender_id"})
 			assert.EqualValues(t, tc.want, got)
 		})
 	}
