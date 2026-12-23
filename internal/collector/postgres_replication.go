@@ -12,7 +12,8 @@ import (
 
 const (
 	// Query for Postgres version 9.6 and older.
-	postgresReplicationQuery96 = "SELECT pid, COALESCE(host(client_addr), '127.0.0.1') AS client_addr, " +
+	postgresReplicationQuery96 = "SELECT COALESCE('slot:' || s.slot_name, 'pid:' || r.pid::text) AS sender_id, " +
+		"COALESCE(host(client_addr), '127.0.0.1') AS client_addr, " +
 		"COALESCE(client_port, '0') AS client_port, " +
 		"usename AS user, application_name, state, " +
 		"CASE WHEN pg_is_in_recovery() THEN COALESCE(pg_xlog_location_diff(pg_last_xlog_receive_location(), sent_location), 0) " +
@@ -24,10 +25,11 @@ const (
 		"ELSE COALESCE(pg_xlog_location_diff(pg_current_xlog_location(), replay_location), 0) END AS total_lag_bytes, " +
 		"NULL::numeric AS write_lag_seconds, NULL::numeric AS flush_lag_seconds, " +
 		"NULL::numeric AS replay_lag_seconds, NULL::numeric AS total_lag_seconds " +
-		"FROM pg_stat_replication"
+		"FROM pg_catalog.pg_stat_replication r LEFT JOIN pg_catalog.pg_replication_slots s ON s.active_pid = r.pid"
 
 	// Query for Postgres versions from 10 and newer.
-	postgresReplicationQueryLatest = "SELECT pid, COALESCE(host(client_addr), '127.0.0.1') AS client_addr, " +
+	postgresReplicationQueryLatest = "SELECT COALESCE('slot:' || s.slot_name, 'pid:' || r.pid::text) AS sender_id, " +
+		"COALESCE(host(client_addr), '127.0.0.1') AS client_addr, " +
 		"COALESCE(client_port, '0') AS client_port, " +
 		"usename AS user, application_name, state, " +
 		"CASE WHEN pg_is_in_recovery() THEN COALESCE(abs(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), sent_lsn)), 0) " +
@@ -41,11 +43,11 @@ const (
 		"COALESCE(EXTRACT(EPOCH FROM flush_lag), 0) AS flush_lag_seconds, " +
 		"COALESCE(EXTRACT(EPOCH FROM replay_lag), 0) AS replay_lag_seconds, " +
 		"COALESCE(EXTRACT(EPOCH FROM write_lag+flush_lag+replay_lag), 0) AS total_lag_seconds " +
-		"FROM pg_stat_replication"
+		"FROM pg_catalog.pg_stat_replication r LEFT JOIN pg_catalog.pg_replication_slots s ON s.active_pid = r.pid"
 
 	// Query for Aurora Postgres versions
 	// See https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora_replica_status.html
-	postgresAuroraReplicationQueryLatest = "SELECT CASE WHEN 'MASTER_SESSION_ID' = session_id THEN '0' ELSE ('x'||substr(md5(session_id),1,8))::bit(32)::bigint END AS pid, " +
+	postgresAuroraReplicationQueryLatest = "SELECT 'aurora:' || server_id AS sender_id, " +
 		"server_id AS client_addr, server_id AS application_name," +
 		"0 AS client_port, 'system' AS user, " +
 		"CASE WHEN 'MASTER_SESSION_ID' = session_id THEN 'writer' ELSE 'reader' END AS state, " +
@@ -66,32 +68,33 @@ type postgresReplicationCollector struct {
 // NewPostgresReplicationCollector returns a new Collector exposing postgres replication stats.
 // For details see https://www.postgresql.org/docs/current/monitoring-stats.html#PG-STAT-REPLICATION-VIEW
 func NewPostgresReplicationCollector(constLabels labels, settings model.CollectorSettings) (Collector, error) {
-	var labelNames = []string{"client_addr", "client_port", "user", "application_name", "state", "lag"}
+	senderLabels := []string{"client_addr", "client_port", "user", "application_name", "state", "sender_id"}
+	phaseLabels := append(senderLabels, "lag")
 
 	return &postgresReplicationCollector{
-		labelNames: labelNames,
+		labelNames: senderLabels,
 		lagbytes: newBuiltinTypedDesc(
 			descOpts{"postgres", "replication", "lag_bytes", "Number of bytes standby is behind than primary in each WAL processing phase.", 0},
 			prometheus.GaugeValue,
-			labelNames, constLabels,
+			phaseLabels, constLabels,
 			settings.Filters,
 		),
 		lagseconds: newBuiltinTypedDesc(
 			descOpts{"postgres", "replication", "lag_seconds", "Number of seconds standby is behind than primary in each WAL processing phase.", 0},
 			prometheus.GaugeValue,
-			labelNames, constLabels,
+			phaseLabels, constLabels,
 			settings.Filters,
 		),
 		lagtotalbytes: newBuiltinTypedDesc(
 			descOpts{"postgres", "replication", "lag_all_bytes", "Number of bytes standby is behind than primary including all phases.", 0},
 			prometheus.GaugeValue,
-			[]string{"client_addr", "client_port", "user", "application_name", "state"}, constLabels,
+			senderLabels, constLabels,
 			settings.Filters,
 		),
 		lagtotalseconds: newBuiltinTypedDesc(
 			descOpts{"postgres", "replication", "lag_all_seconds", "Number of seconds standby is behind than primary including all phases.", 0},
 			prometheus.GaugeValue,
-			[]string{"client_addr", "client_port", "user", "application_name", "state"}, constLabels,
+			senderLabels, constLabels,
 			settings.Filters,
 		),
 	}, nil
@@ -111,45 +114,46 @@ func (c *postgresReplicationCollector) Update(config Config, ch chan<- prometheu
 		return err
 	}
 
-	// Parse pg_stat_replication stats.
-	stats := parsePostgresReplicationStats(res, c.labelNames)
+	c.collectStats(res, ch)
+	return nil
+}
 
-	for _, stat := range stats {
+func (c *postgresReplicationCollector) collectStats(res *model.PGResult, ch chan<- prometheus.Metric) {
+	for _, stat := range parsePostgresReplicationStats(res, c.labelNames) {
+		labels := []string{stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state, stat.senderID}
 		if value, ok := stat.values["pending_lag_bytes"]; ok {
-			ch <- c.lagbytes.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state, "pending")
+			ch <- c.lagbytes.newConstMetric(value, append(labels, "pending")...)
 		}
 		if value, ok := stat.values["write_lag_bytes"]; ok {
-			ch <- c.lagbytes.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state, "write")
+			ch <- c.lagbytes.newConstMetric(value, append(labels, "write")...)
 		}
 		if value, ok := stat.values["flush_lag_bytes"]; ok {
-			ch <- c.lagbytes.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state, "flush")
+			ch <- c.lagbytes.newConstMetric(value, append(labels, "flush")...)
 		}
 		if value, ok := stat.values["replay_lag_bytes"]; ok {
-			ch <- c.lagbytes.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state, "replay")
+			ch <- c.lagbytes.newConstMetric(value, append(labels, "replay")...)
 		}
 		if value, ok := stat.values["write_lag_seconds"]; ok {
-			ch <- c.lagseconds.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state, "write")
+			ch <- c.lagseconds.newConstMetric(value, append(labels, "write")...)
 		}
 		if value, ok := stat.values["flush_lag_seconds"]; ok {
-			ch <- c.lagseconds.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state, "flush")
+			ch <- c.lagseconds.newConstMetric(value, append(labels, "flush")...)
 		}
 		if value, ok := stat.values["replay_lag_seconds"]; ok {
-			ch <- c.lagseconds.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state, "replay")
+			ch <- c.lagseconds.newConstMetric(value, append(labels, "replay")...)
 		}
 		if value, ok := stat.values["total_lag_bytes"]; ok {
-			ch <- c.lagtotalbytes.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state)
+			ch <- c.lagtotalbytes.newConstMetric(value, labels...)
 		}
 		if value, ok := stat.values["total_lag_seconds"]; ok {
-			ch <- c.lagtotalseconds.newConstMetric(value, stat.clientaddr, stat.clientport, stat.user, stat.applicationName, stat.state)
+			ch <- c.lagtotalseconds.newConstMetric(value, labels...)
 		}
 	}
-
-	return nil
 }
 
 // postgresReplicationStat represents per-replica stats based on pg_stat_replication.
 type postgresReplicationStat struct {
-	pid             string
+	senderID        string
 	clientaddr      string
 	clientport      string
 	user            string
@@ -170,8 +174,8 @@ func parsePostgresReplicationStats(r *model.PGResult, labelNames []string) map[s
 		// collect label values
 		for i, colname := range r.Colnames {
 			switch string(colname.Name) {
-			case "pid":
-				stat.pid = row[i].String
+			case "sender_id":
+				stat.senderID = row[i].String
 			case "client_addr":
 				stat.clientaddr = row[i].String
 			case "client_port":
@@ -184,12 +188,6 @@ func parsePostgresReplicationStats(r *model.PGResult, labelNames []string) map[s
 				stat.state = row[i].String
 			}
 		}
-
-		// use pid as key in the map
-		pid := stat.pid
-
-		// Put stats with labels (but with no data values yet) into stats store.
-		stats[pid] = stat
 
 		// fetch data values from columns
 		for i, colname := range r.Colnames {
@@ -210,34 +208,31 @@ func parsePostgresReplicationStats(r *model.PGResult, labelNames []string) map[s
 				continue
 			}
 
-			s := stats[pid]
-
 			// Run column-specific logic
 			switch string(colname.Name) {
 			case "pending_lag_bytes":
-				s.values["pending_lag_bytes"] = v
+				stat.values["pending_lag_bytes"] = v
 			case "write_lag_bytes":
-				s.values["write_lag_bytes"] = v
+				stat.values["write_lag_bytes"] = v
 			case "flush_lag_bytes":
-				s.values["flush_lag_bytes"] = v
+				stat.values["flush_lag_bytes"] = v
 			case "replay_lag_bytes":
-				s.values["replay_lag_bytes"] = v
+				stat.values["replay_lag_bytes"] = v
 			case "write_lag_seconds":
-				s.values["write_lag_seconds"] = v
+				stat.values["write_lag_seconds"] = v
 			case "flush_lag_seconds":
-				s.values["flush_lag_seconds"] = v
+				stat.values["flush_lag_seconds"] = v
 			case "replay_lag_seconds":
-				s.values["replay_lag_seconds"] = v
+				stat.values["replay_lag_seconds"] = v
 			case "total_lag_bytes":
-				s.values["total_lag_bytes"] = v
+				stat.values["total_lag_bytes"] = v
 			case "total_lag_seconds":
-				s.values["total_lag_seconds"] = v
+				stat.values["total_lag_seconds"] = v
 			default:
 				continue
 			}
-
-			stats[pid] = s
 		}
+		stats[stat.senderID] = stat
 	}
 
 	return stats
